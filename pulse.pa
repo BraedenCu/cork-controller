@@ -1,0 +1,6 @@
+# Minimal headless PulseAudio: Bluetooth output only.
+load-module module-native-protocol-unix auth-anonymous=1 socket=/run/pulse/native
+load-module module-bluetooth-policy
+load-module module-bluez5-discover
+load-module module-switch-on-connect
+load-module module-always-sink

@@ -1,0 +1,8 @@
+services:
+  cork:
+    build: .
+    restart: always
+    privileged: true        # GPIO access
+    network_mode: host
+    labels:
+      io.balena.features.dbus: '1'   # host system bus -> host BlueZ
