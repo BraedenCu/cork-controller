@@ -75,3 +75,9 @@ def test_voice_lines_reject_gaps(tmp_path):
     f.write_text('[{"id": 1, "name": "a"}, {"id": 3, "name": "b"}]')
     with pytest.raises(ValueError):
         load_voice_lines(f)
+
+
+def test_camera_script_parses():
+    # stream.py needs Aravis to import, so just check it compiles (e.g. no non-ASCII in bytes literals)
+    import ast
+    ast.parse((Path(__file__).resolve().parent.parent / "camera" / "stream.py").read_text())

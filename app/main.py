@@ -11,7 +11,7 @@ import time
 
 import config
 from cooldown import Cooldown
-from sounds_api import SoundStore, serve
+from sounds_api import Presses, SoundStore, serve
 from speaker import Speaker
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
@@ -35,6 +35,7 @@ def main() -> None:
 
     plays: queue.Queue[str] = queue.Queue()
     cooldown = Cooldown(cfg.cooldown_s)
+    presses = Presses()
 
     def player() -> None:  # one at a time, in press order
         while True:
@@ -51,7 +52,7 @@ def main() -> None:
             time.sleep(KEEPALIVE_S)
 
     threading.Thread(target=player, daemon=True).start()
-    threading.Thread(target=serve, args=(store, plays.put, cfg.api_port), daemon=True).start()
+    threading.Thread(target=serve, args=(store, plays.put, cfg.api_port, presses), daemon=True).start()
     threading.Thread(target=keepalive, daemon=True).start()
 
     # imported here so --play works without GPIO
@@ -74,8 +75,12 @@ def main() -> None:
         while True:
             for event in lines.read_edge_events():
                 name = by_pin.get(event.line_offset)
-                if name and cooldown.allow(name):
-                    log.info("button %s pressed", name)
+                if not name:
+                    continue
+                played = cooldown.allow(name)
+                presses.add(name, played)  # every press shows on the web page
+                log.info("button %s pressed%s", name, "" if played else " (cooldown, not played)")
+                if played:
                     plays.put(name)
 
 

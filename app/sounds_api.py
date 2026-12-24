@@ -9,11 +9,16 @@ built into the image, so a new recording works immediately, without a redeploy.
     POST   /sounds/<name>       body = the audio file (any format ffmpeg reads)
     POST   /sounds/<name>/play  play it on the speaker now
     DELETE /sounds/<name>       go back to the built-in clip
+    GET    /presses             -> {"presses": [{"n": 7, "name": "water", "at": "14:02:11", "played": true}, ...]}
+                                   newest first; n counts up from 1 since the app started
 """
 import json
 import logging
 import subprocess
 import tempfile
+import threading
+import time
+from collections import deque
 from http import server
 from pathlib import Path
 from socketserver import ThreadingMixIn
@@ -77,7 +82,28 @@ class SoundStore:
         log.info("reset %s to built-in clip", name)
 
 
-def make_handler(store: SoundStore, play):
+class Presses:
+    """The last few button presses, for the web page to show."""
+
+    def __init__(self, keep: int = 20):
+        self.lock = threading.Lock()
+        self.items = deque(maxlen=keep)
+        self.count = 0
+
+    def add(self, name: str, played: bool) -> None:
+        with self.lock:
+            self.count += 1
+            self.items.appendleft({"n": self.count, "name": name,
+                                   "at": time.strftime("%H:%M:%S"), "played": played})
+
+    def recent(self):
+        with self.lock:
+            return list(self.items)
+
+
+def make_handler(store: SoundStore, play, presses: Presses | None = None):
+    presses = presses or Presses()
+
     class Handler(server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -108,6 +134,8 @@ def make_handler(store: SoundStore, play):
         def do_GET(self):
             if self.path.rstrip("/") == "/sounds":
                 return self._send(200, store.list())
+            if self.path.rstrip("/") == "/presses":
+                return self._send(200, {"presses": presses.recent()})
             self._send(404, {"error": "not found"})
 
         def do_POST(self):
@@ -143,6 +171,6 @@ class Server(ThreadingMixIn, server.HTTPServer):
     daemon_threads = True
 
 
-def serve(store: SoundStore, play, port: int = 8081) -> None:
+def serve(store: SoundStore, play, port: int = 8081, presses: Presses | None = None) -> None:
     log.info("sound upload API on port %d", port)
-    Server(("", port), make_handler(store, play)).serve_forever()
+    Server(("", port), make_handler(store, play, presses)).serve_forever()

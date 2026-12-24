@@ -38,9 +38,17 @@ button{background:#2a2a2a;color:#eee;border:1px solid #555;border-radius:5px;pad
 button:hover{background:#3a3a3a}
 input[type=file]{color:#bbb;max-width:100%}
 #msg{min-height:20px;color:#fc6;margin-top:8px}
+#press{margin-top:12px;padding:14px;border-radius:6px;background:#1c1c1c;border:1px solid #333;
+       font-size:22px;font-weight:700;text-transform:capitalize;transition:background .3s}
+#press.flash{background:#7a4a00;border-color:#fc6}
+#press .tag{font-weight:400;text-transform:none;font-size:13px}
+.row.hit{background:#3a2a00}
+#log{font-size:13px;color:#aaa;margin-top:6px}
 </style></head>
 <body><main>
 <img src="/stream.mjpg" alt="camera">
+<div id=press>No button pressed yet <span class=tag>(waiting)</span></div>
+<div id=log></div>
 <h2>Voice lines</h2>
 <div id=rows>Loading...</div>
 <div id=msg></div>
@@ -63,6 +71,7 @@ async function load() {
   for (const s of sounds) {
     const row = document.createElement("div");
     row.className = "row";
+    row.dataset.name = s.name;
     row.innerHTML = `<div><div class=name>${s.id}. ${s.name}</div>
       <div class=tag>${s.plays_when}</div>
       <div class=tag>${s.custom ? "your recording" : "built-in placeholder"}</div></div>
@@ -91,6 +100,32 @@ async function load() {
   }
 }
 load();
+const pressesUrl = location.protocol + "//" + location.hostname + ":8081/presses";
+let lastN = null;
+async function pollPresses() {
+  try {
+    const {presses} = await call("GET", pressesUrl);
+    const newest = presses[0];
+    if (newest && lastN !== null && newest.n !== lastN) {
+      const box = document.getElementById("press");
+      box.innerHTML = `${newest.name} pressed <span class=tag>at ${newest.at}${newest.played ? "" : " (cooldown, no sound)"}</span>`;
+      box.classList.remove("flash"); void box.offsetWidth; box.classList.add("flash");
+      setTimeout(() => box.classList.remove("flash"), 1500);
+      const row = document.querySelector(`.row[data-name="${newest.name}"]`);
+      if (row) { row.classList.add("hit"); setTimeout(() => row.classList.remove("hit"), 1500); }
+    } else if (newest && lastN === null) {
+      document.getElementById("press").innerHTML =
+        `Last: ${newest.name} <span class=tag>at ${newest.at}</span>`;
+    }
+    if (newest) lastN = newest.n; else lastN = 0;
+    document.getElementById("log").textContent = presses.length
+      ? "Recent: " + presses.slice(0, 8).map(p => `${p.name} ${p.at}`).join("  |  ") : "";
+  } catch (e) {
+    document.getElementById("press").innerHTML = `Button service unreachable <span class=tag>${e.message}</span>`;
+  }
+  setTimeout(pollPresses, 500);
+}
+pollPresses();
 </script></body></html>"""
 
 

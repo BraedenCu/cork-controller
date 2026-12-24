@@ -83,3 +83,21 @@ def test_upload_converts_then_reset(api, store):
     assert call("GET", url)[1][0]["custom"] is True
     assert call("DELETE", url + "/water")[0] == 200
     assert not wav.exists()
+
+
+def test_presses_newest_first(store):
+    from sounds_api import Presses
+    presses = Presses(keep=2)
+    srv = Server(("127.0.0.1", 0), make_handler(store, lambda n: None, presses))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/presses"
+    try:
+        assert call("GET", url) == (200, {"presses": []})
+        presses.add("water", True)
+        presses.add("food", False)
+        presses.add("water", True)
+        status, body = call("GET", url)
+        assert status == 200
+        assert [(p["n"], p["name"], p["played"]) for p in body["presses"]] == [(3, "water", True), (2, "food", False)]
+    finally:
+        srv.shutdown()
