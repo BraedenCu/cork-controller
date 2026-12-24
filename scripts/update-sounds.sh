@@ -1,8 +1,10 @@
 #!/bin/sh
-# Turn recordings/<button>.mp4 (or .m4a) into sounds/<button>.wav and deploy.
+# Turn recordings/<n>.mp4 (or .m4a) into sounds/<n>.wav and deploy.
+# <n> is the voice line number from voice_lines.json (1 dukey, 2 water, ...).
+# (Or skip this: upload a recording on the camera page, http://<pi>:8080.)
 #
 #   scripts/update-sounds.sh            convert every recording, then deploy
-#   scripts/update-sounds.sh walk       convert just the walk button, then deploy
+#   scripts/update-sounds.sh 4          convert just voice line 4, then deploy
 #   NO_DEPLOY=1 scripts/update-sounds.sh  convert only
 #
 # Each clip gets silence trimmed from both ends and its loudness evened out,

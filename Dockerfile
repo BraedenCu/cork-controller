@@ -3,7 +3,7 @@ FROM debian:trixie-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       pulseaudio pulseaudio-module-bluetooth pulseaudio-utils \
-      bluez python3 python3-libgpiod \
+      bluez python3 python3-libgpiod ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # Use the host's BlueZ over the system bus that balena mounts in.
@@ -12,7 +12,7 @@ ENV DBUS_SYSTEM_BUS_ADDRESS=unix:path=/host/run/dbus/system_bus_socket \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
-COPY pulse.pa start.sh ./
+COPY pulse.pa start.sh voice_lines.json ./
 COPY app/ ./
 COPY sounds/ ./sounds/
 CMD ["/app/start.sh"]

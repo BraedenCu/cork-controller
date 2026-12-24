@@ -1,7 +1,7 @@
 """Cork's buttons: GPIO press -> play that button's clip on the Bluetooth speaker.
 
     python3 main.py              run the button listener (the container's default)
-    python3 main.py --play water play one clip now (for testing without buttons)
+    python3 main.py --play water play one voice line now (for testing without buttons)
 """
 import logging
 import queue
@@ -11,6 +11,7 @@ import time
 
 import config
 from cooldown import Cooldown
+from sounds_api import SoundStore, serve
 from speaker import Speaker
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
@@ -22,14 +23,15 @@ KEEPALIVE_S = 30
 def main() -> None:
     cfg = config.load()
     speaker = Speaker(cfg.speaker_mac, cfg.speaker_name)
+    store = SoundStore(cfg.voice_lines, cfg.sounds_dir, cfg.custom_sounds_dir)
 
     if len(sys.argv) == 3 and sys.argv[1] == "--play":
-        ok = speaker.play(cfg.sounds_dir / f"{sys.argv[2]}.wav")
+        ok = speaker.play(store.path(sys.argv[2]))
         sys.exit(0 if ok else 1)
 
-    for b in cfg.buttons:
-        if not (cfg.sounds_dir / f"{b.name}.wav").exists():
-            log.warning("no sound file for button %r (GPIO %d)", b.name, b.pin)
+    for v in cfg.voice_lines:
+        if not store.path(v.name).exists():
+            log.warning("no sound file for voice line %d (%s)", v.id, v.name)
 
     plays: queue.Queue[str] = queue.Queue()
     cooldown = Cooldown(cfg.cooldown_s)
@@ -38,7 +40,7 @@ def main() -> None:
         while True:
             name = plays.get()
             log.info("playing %s", name)
-            speaker.play(cfg.sounds_dir / f"{name}.wav")
+            speaker.play(store.path(name))
 
     def keepalive() -> None:  # reconnect if the JBL dropped or auto-powered-off
         while True:
@@ -49,6 +51,7 @@ def main() -> None:
             time.sleep(KEEPALIVE_S)
 
     threading.Thread(target=player, daemon=True).start()
+    threading.Thread(target=serve, args=(store, plays.put, cfg.api_port), daemon=True).start()
     threading.Thread(target=keepalive, daemon=True).start()
 
     # imported here so --play works without GPIO

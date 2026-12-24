@@ -1,0 +1,7 @@
+[
+  {"id": 1, "name": "dukey", "says": "dukey",      "plays_when": "dukey button pressed (GPIO 17)"},
+  {"id": 2, "name": "water", "says": "water",      "plays_when": "water button pressed (GPIO 27)"},
+  {"id": 3, "name": "food",  "says": "food",       "plays_when": "food button pressed (GPIO 22)"},
+  {"id": 4, "name": "walk",  "says": "walk",       "plays_when": "walk button pressed (GPIO 23)"},
+  {"id": 5, "name": "hello", "says": "hello cork", "plays_when": "camera sees a dog (at most every 5 min)"}
+]

@@ -1,17 +1,22 @@
-"""Live MJPEG stream of the FLIR USB3 Vision camera at http://<pi>:8080/"""
-import io
+"""Live MJPEG stream of the FLIR USB3 Vision camera at http://<pi>:8080/,
+with off-the-shelf dog detection drawn on the picture and served at /status."""
+import json
 import logging
 import os
 import socketserver
 import threading
 import time
+import urllib.request
 from http import server
 
 import gi
 
 gi.require_version("Aravis", "0.8")
 from gi.repository import Aravis  # noqa: E402
-from PIL import Image  # noqa: E402
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+from detect import DogDetector  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s camera: %(message)s")
 PORT = int(os.environ.get("CAMERA_PORT", "8080"))
@@ -20,9 +25,73 @@ QUALITY = int(os.environ.get("CAMERA_JPEG_QUALITY", "80"))
 
 PAGE = b"""<!doctype html><html><head><title>Cork cam</title>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<style>body{margin:0;background:#111;display:grid;place-items:center;height:100vh}
-img{max-width:100%;max-height:100vh}</style></head>
-<body><img src="/stream.mjpg" alt="camera"></body></html>"""
+<style>
+body{margin:0;background:#111;color:#eee;font:15px system-ui,sans-serif}
+main{max-width:760px;margin:0 auto;padding:12px}
+img{width:100%;display:block;border-radius:6px;background:#000}
+h2{font-size:16px;margin:20px 0 8px}
+.row{display:grid;grid-template-columns:150px 1fr auto auto auto;gap:8px;align-items:center;
+     padding:8px 0;border-top:1px solid #333}
+.name{font-weight:600;text-transform:capitalize}
+.tag{font-size:12px;color:#999}
+button{background:#2a2a2a;color:#eee;border:1px solid #555;border-radius:5px;padding:6px 10px;cursor:pointer}
+button:hover{background:#3a3a3a}
+input[type=file]{color:#bbb;max-width:100%}
+#msg{min-height:20px;color:#fc6;margin-top:8px}
+</style></head>
+<body><main>
+<img src="/stream.mjpg" alt="camera">
+<h2>Voice lines</h2>
+<div id=rows>Loading...</div>
+<div id=msg></div>
+</main>
+<script>
+const api = location.protocol + "//" + location.hostname + ":8081/sounds";
+const msg = t => document.getElementById("msg").textContent = t;
+async function call(method, url, body) {
+  const r = await fetch(url, {method, body});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+async function load() {
+  let sounds;
+  try { sounds = await call("GET", api); }
+  catch (e) { document.getElementById("rows").textContent = "Sound service unreachable: " + e.message; return; }
+  const rows = document.getElementById("rows");
+  rows.innerHTML = "";
+  for (const s of sounds) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.innerHTML = `<div><div class=name>${s.id}. ${s.name}</div>
+      <div class=tag>${s.plays_when}</div>
+      <div class=tag>${s.custom ? "your recording" : "built-in placeholder"}</div></div>
+      <input type=file accept="audio/*,video/mp4,.m4a,.mp4">
+      <button data-a=upload>Upload</button><button data-a=play>&#9654; Play</button>
+      <button data-a=reset ${s.custom ? "" : "disabled"}>Reset</button>`;
+    row.onclick = async ev => {
+      const a = ev.target.dataset.a; if (!a) return;
+      const url = api + "/" + s.name;
+      try {
+        if (a === "upload") {
+          const f = row.querySelector("input").files[0];
+          if (!f) return msg("Choose a file for " + s.name + " first.");
+          msg("Uploading " + f.name + "...");
+          await call("POST", url, f);
+          msg(s.name + " updated.");
+        } else if (a === "play") {
+          await call("POST", url + "/play"); msg("Playing " + s.name + ".");
+        } else if (a === "reset") {
+          await call("DELETE", url); msg(s.name + " is back to the built-in clip.");
+        }
+        if (a !== "play") load();
+      } catch (e) { msg("Error: " + e.message); }
+    };
+    rows.appendChild(row);
+  }
+}
+load();
+</script></body></html>"""
 
 
 class Frames:
@@ -46,6 +115,109 @@ class Frames:
 
 frames = Frames()
 
+GONE_AFTER_S = 5.0  # no detection for this long -> "dog left"
+SOUNDS_API = os.environ.get("SOUNDS_API", "http://127.0.0.1:8081/sounds")
+GREET_LINE = os.environ.get("GREET_LINE", "hello")  # voice line played when a dog shows up
+GREET_COOLDOWN_S = float(os.environ.get("GREET_COOLDOWN_SECONDS", "300"))
+BOX_HOLD_S = 3.0    # keep drawing the last box this long (detection runs ~1x/s on a Pi 4)
+
+
+class Greeter:
+    """Says hello (via the buttons app, which owns the speaker) at most once per cooldown."""
+
+    def __init__(self):
+        self.last = None
+
+    def maybe_greet(self):
+        now = time.monotonic()
+        if self.last is not None and now - self.last < GREET_COOLDOWN_S:
+            return
+        self.last = now
+        threading.Thread(target=self._play, daemon=True).start()
+
+    def _play(self):
+        try:
+            req = urllib.request.Request(f"{SOUNDS_API}/{GREET_LINE}/play", method="POST")
+            urllib.request.urlopen(req, timeout=5).read()
+            logging.info("greeted the dog (%s)", GREET_LINE)
+        except Exception as e:
+            logging.warning("could not play greeting: %s", e)
+
+
+greeter = Greeter()
+
+
+class Dogs:
+    """Runs the detector on the newest frame in its own thread (it is slower than the camera)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.new_frame = threading.Event()
+        self.latest = None
+        self.boxes = []          # [(confidence, (x1, y1, x2, y2))] from the last detection
+        self.boxes_at = 0.0
+        self.last_seen = None    # wall-clock time of last detection
+        self.seen_at = 0.0       # monotonic time of last detection
+        self.present = False
+
+    def offer(self, gray):
+        with self.lock:
+            self.latest = gray
+        self.new_frame.set()
+
+    def current_boxes(self):
+        with self.lock:
+            return self.boxes if time.monotonic() - self.boxes_at < BOX_HOLD_S else []
+
+    def status(self):
+        with self.lock:
+            best = max((c for c, _ in self.boxes), default=None)
+            return {
+                "dog": self.present,
+                "confidence": round(best, 2) if best is not None and self.boxes else None,
+                "last_seen": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(self.last_seen))
+                if self.last_seen else None,
+            }
+
+    def run(self):
+        detector = DogDetector()
+        logging.info("dog detector ready")
+        while True:
+            self.new_frame.wait()
+            self.new_frame.clear()
+            with self.lock:
+                gray = self.latest
+            found = detector.detect(gray)
+            now = time.monotonic()
+            with self.lock:
+                self.boxes, self.boxes_at = found, now
+                if found:
+                    self.last_seen = time.time()
+                    self.seen_at = now
+                    if not self.present:
+                        self.present = True
+                        logging.info("dog seen (%.0f%%)", 100 * max(c for c, _ in found))
+                        greeter.maybe_greet()
+                elif self.present and now - self.seen_at > GONE_AFTER_S:
+                    self.present = False
+                    logging.info("dog gone")
+
+
+dogs = Dogs()
+
+
+def encode(gray):
+    boxes = dogs.current_boxes()
+    img = gray
+    if boxes:
+        img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        for conf, (x1, y1, x2, y2) in boxes:
+            cv2.rectangle(img, (x1, y1), (x2, y2), (0, 200, 255), 2)
+            cv2.putText(img, f"dog {conf:.0%}", (x1 + 4, max(y1 - 6, 14)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 200, 255), 2)
+    ok, jpeg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, QUALITY])
+    return jpeg.tobytes()
+
 
 def try_set(what, fn, *args):
     try:
@@ -66,7 +238,8 @@ def capture_forever():
 def capture():
     cam = Aravis.Camera.new(None)  # first camera found
     logging.info("opened %s %s", cam.get_vendor_name(), cam.get_model_name())
-    try_set("pixel format", cam.set_string, "PixelFormat", "Mono8")
+    if cam.get_string("PixelFormat") != "Mono8":
+        try_set("pixel format", cam.set_string, "PixelFormat", "Mono8")
     try_set("auto exposure", cam.set_string, "ExposureAuto", "Continuous")
     try_set("auto gain", cam.set_string, "GainAuto", "Continuous")
     try_set("frame rate enable", cam.set_boolean, "AcquisitionFrameRateEnable", True)
@@ -90,10 +263,9 @@ def capture():
             if buf.get_status() == Aravis.BufferStatus.SUCCESS:
                 failures = 0
                 w, h = buf.get_image_width(), buf.get_image_height()
-                img = Image.frombuffer("L", (w, h), buf.get_data(), "raw", "L", 0, 1)
-                out = io.BytesIO()
-                img.save(out, "JPEG", quality=QUALITY)
-                frames.put(out.getvalue())
+                gray = np.frombuffer(buf.get_data(), np.uint8).reshape(h, w).copy()
+                dogs.offer(gray)
+                frames.put(encode(gray))
             stream.push_buffer(buf)
     finally:
         try_set("stop", cam.stop_acquisition)
@@ -110,6 +282,13 @@ class Handler(server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(PAGE)))
             self.end_headers()
             self.wfile.write(PAGE)
+        elif self.path == "/status":
+            body = json.dumps(dogs.status()).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/snapshot.jpg":
             frame = frames.next_frame()
             if frame is None:
@@ -150,6 +329,7 @@ def report():
         logging.info("jpeg frames=%d", frames.count)
 
 
+threading.Thread(target=dogs.run, daemon=True).start()
 threading.Thread(target=capture_forever, daemon=True).start()
 threading.Thread(target=report, daemon=True).start()
 Server(("", PORT), Handler).serve_forever()
