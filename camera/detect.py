@@ -17,10 +17,10 @@ class DogDetector:
         )
         self.min_confidence = min_confidence
 
-    def detect(self, gray: np.ndarray) -> list[tuple[float, tuple[int, int, int, int]]]:
-        """Return [(confidence, (x1, y1, x2, y2)), ...] for dogs in a grayscale frame."""
-        h, w = gray.shape[:2]
-        bgr = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)  # model expects 3 channels
+    def detect(self, img: np.ndarray) -> list[tuple[float, tuple[int, int, int, int]]]:
+        """Return [(confidence, (x1, y1, x2, y2)), ...] for dogs in a grayscale or BGR frame."""
+        h, w = img.shape[:2]
+        bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR) if img.ndim == 2 else img  # model wants 3 channels
         self.net.setInput(cv2.dnn.blobFromImage(bgr, size=(300, 300), swapRB=True))
         out = self.net.forward()  # [1, 1, N, 7]: _, class, conf, x1, y1, x2, y2
         dogs = []

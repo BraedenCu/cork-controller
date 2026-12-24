@@ -12,7 +12,7 @@ services:
   camera:
     build: ./camera
     restart: always
-    privileged: true        # /dev/media*, /dev/video*, /dev/dma_heap
+    privileged: true        # FLIR over USB; Pi camera via /dev/media*, /dev/video*, /dev/dma_heap
     network_mode: host      # serves http://192.168.86.104:8080
     labels:
       io.balena.features.kernel-modules: '1'

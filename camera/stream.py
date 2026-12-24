@@ -1,5 +1,10 @@
-"""Live MJPEG stream of the FLIR USB3 Vision camera at http://<pi>:8080/,
-with off-the-shelf dog detection drawn on the picture and served at /status."""
+"""Live MJPEG stream at http://<pi>:8080/ from whichever camera is selected (FLIR over
+USB, or the Pi's ribbon camera), with off-the-shelf dog detection drawn on the picture
+and served at /status.
+
+    GET  /cameras        -> {"active": "flir", "cameras": [{"id", "label", "available"}, ...]}
+    POST /cameras/<id>   switch the stream and the dog detector to that camera
+"""
 import json
 import logging
 import os
@@ -17,10 +22,10 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 
 from detect import DogDetector  # noqa: E402
+from sources import Cameras, FlirSource, PiCamSource  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s camera: %(message)s")
 PORT = int(os.environ.get("CAMERA_PORT", "8080"))
-FPS = float(os.environ.get("CAMERA_FPS", "15"))
 QUALITY = int(os.environ.get("CAMERA_JPEG_QUALITY", "80"))
 
 PAGE = b"""<!doctype html><html><head><title>Cork cam</title>
@@ -44,8 +49,12 @@ input[type=file]{color:#bbb;max-width:100%}
 #press .tag{font-weight:400;text-transform:none;font-size:13px}
 .row.hit{background:#3a2a00}
 #log{font-size:13px;color:#aaa;margin-top:6px}
+.bar{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+select{background:#2a2a2a;color:#eee;border:1px solid #555;border-radius:5px;padding:6px}
 </style></head>
 <body><main>
+<div class=bar><label for=cam>Camera</label><select id=cam></select>
+<span class=tag>dog detection runs on the selected camera</span></div>
 <img src="/stream.mjpg" alt="camera">
 <div id=press>No button pressed yet <span class=tag>(waiting)</span></div>
 <div id=log></div>
@@ -100,6 +109,25 @@ async function load() {
   }
 }
 load();
+async function loadCameras() {
+  const sel = document.getElementById("cam");
+  try {
+    const {active, cameras} = await call("GET", "/cameras");
+    sel.innerHTML = "";
+    for (const c of cameras) {
+      const o = document.createElement("option");
+      o.value = c.id; o.textContent = c.label + (c.available ? "" : " (not found)");
+      o.disabled = !c.available && c.id !== active; o.selected = c.id === active;
+      sel.appendChild(o);
+    }
+  } catch (e) { msg("Camera list unavailable: " + e.message); }
+}
+document.getElementById("cam").onchange = async ev => {
+  try { await call("POST", "/cameras/" + ev.target.value); msg("Switched camera."); }
+  catch (e) { msg("Error: " + e.message); }
+  loadCameras();
+};
+loadCameras();
 const pressesUrl = location.protocol + "//" + location.hostname + ":8081/presses";
 let lastN = null;
 async function pollPresses() {
@@ -195,10 +223,14 @@ class Dogs:
         self.seen_at = 0.0       # monotonic time of last detection
         self.present = False
 
-    def offer(self, gray):
+    def offer(self, img):
         with self.lock:
-            self.latest = gray
+            self.latest = img
         self.new_frame.set()
+
+    def clear_boxes(self):  # old boxes do not fit the new camera's picture
+        with self.lock:
+            self.boxes = []
 
     def current_boxes(self):
         with self.lock:
@@ -221,8 +253,8 @@ class Dogs:
             self.new_frame.wait()
             self.new_frame.clear()
             with self.lock:
-                gray = self.latest
-            found = detector.detect(gray)
+                img = self.latest
+            found = detector.detect(img)
             now = time.monotonic()
             with self.lock:
                 self.boxes, self.boxes_at = found, now
@@ -241,11 +273,13 @@ class Dogs:
 dogs = Dogs()
 
 
-def encode(gray):
+def encode(img):
     boxes = dogs.current_boxes()
-    img = gray
     if boxes:
-        img = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        else:
+            img = img.copy()  # the detector may still be reading the original
         for conf, (x1, y1, x2, y2) in boxes:
             cv2.rectangle(img, (x1, y1), (x2, y2), (0, 200, 255), 2)
             cv2.putText(img, f"dog {conf:.0%}", (x1 + 4, max(y1 - 6, 14)),
@@ -254,63 +288,39 @@ def encode(gray):
     return jpeg.tobytes()
 
 
-def try_set(what, fn, *args):
-    try:
-        fn(*args)
-    except Exception as e:  # camera may not expose every feature
-        logging.warning("could not set %s: %s", what, e)
+def on_frame(img):
+    dogs.offer(img)
+    frames.put(encode(img))
 
 
-def capture_forever():
-    while True:
-        try:
-            capture()
-        except Exception:
-            logging.exception("camera error, retrying in 3 s")
-        time.sleep(3)
-
-
-def capture():
-    cam = Aravis.Camera.new(None)  # first camera found
-    logging.info("opened %s %s", cam.get_vendor_name(), cam.get_model_name())
-    if cam.get_string("PixelFormat") != "Mono8":
-        try_set("pixel format", cam.set_string, "PixelFormat", "Mono8")
-    try_set("auto exposure", cam.set_string, "ExposureAuto", "Continuous")
-    try_set("auto gain", cam.set_string, "GainAuto", "Continuous")
-    try_set("frame rate enable", cam.set_boolean, "AcquisitionFrameRateEnable", True)
-    try_set("frame rate", cam.set_frame_rate, FPS)
-
-    stream = cam.create_stream(None, None)
-    payload = cam.get_payload()
-    for _ in range(6):
-        stream.push_buffer(Aravis.Buffer.new_allocate(payload))
-    cam.start_acquisition()
-    logging.info("streaming on port %d at %.0f fps", PORT, FPS)
-    failures = 0
-    try:
-        while True:
-            buf = stream.timeout_pop_buffer(2_000_000)  # microseconds
-            if buf is None:
-                failures += 1
-                if failures >= 5:
-                    raise RuntimeError("no frames for 10 s")
-                continue
-            if buf.get_status() == Aravis.BufferStatus.SUCCESS:
-                failures = 0
-                w, h = buf.get_image_width(), buf.get_image_height()
-                gray = np.frombuffer(buf.get_data(), np.uint8).reshape(h, w).copy()
-                dogs.offer(gray)
-                frames.put(encode(gray))
-            stream.push_buffer(buf)
-    finally:
-        try_set("stop", cam.stop_acquisition)
+cameras = Cameras([FlirSource(), PiCamSource()], on_frame, on_switch=dogs.clear_boxes)
 
 
 class Handler(server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def _json(self, code, obj):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        parts = self.path.strip("/").split("/")
+        if len(parts) == 2 and parts[0] == "cameras":
+            if parts[1] not in cameras.sources:
+                return self._json(404, {"error": "unknown camera"})
+            # switching waits for the old camera to stop, so do it off the request thread
+            threading.Thread(target=cameras.select, args=(parts[1],), daemon=True).start()
+            return self._json(200, {"ok": True, "active": parts[1]})
+        self._json(404, {"error": "not found"})
+
     def do_GET(self):
+        if self.path == "/cameras":
+            return self._json(200, cameras.list())
         if self.path in ("/", "/index.html"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
@@ -318,12 +328,7 @@ class Handler(server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(PAGE)
         elif self.path == "/status":
-            body = json.dumps(dogs.status()).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._json(200, dogs.status())
         elif self.path == "/snapshot.jpg":
             frame = frames.next_frame()
             if frame is None:
@@ -365,6 +370,6 @@ def report():
 
 
 threading.Thread(target=dogs.run, daemon=True).start()
-threading.Thread(target=capture_forever, daemon=True).start()
+cameras.select(cameras.default())  # FLIR if plugged in, else the Pi camera
 threading.Thread(target=report, daemon=True).start()
 Server(("", PORT), Handler).serve_forever()
