@@ -3,7 +3,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_BUTTONS = "water:17,food:27,outside:22"
+DEFAULT_BUTTONS = "dukey:17,water:27,food:22,walk:23"
 
 
 @dataclass(frozen=True)

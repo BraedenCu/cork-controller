@@ -6,3 +6,11 @@ services:
     network_mode: host
     labels:
       io.balena.features.dbus: '1'   # host system bus -> host BlueZ
+
+  camera:
+    build: ./camera
+    restart: always
+    privileged: true        # /dev/media*, /dev/video*, /dev/dma_heap
+    network_mode: host      # serves http://192.168.86.104:8080
+    labels:
+      io.balena.features.kernel-modules: '1'
